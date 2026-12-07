@@ -1407,6 +1407,242 @@ def make_generators_box(ds):
 
     return fig
 
+def _power_sources_dataframe(ds) -> pd.DataFrame:
+    """
+    Return hourly power for the three power sources as a DataFrame.
+
+    Columns:
+        Solar, Wind, WEC
+
+    Assumes ds has already been resampled to hourly averages by
+    resample_and_combine().
+    """
+    dfs = []
+
+    if "current" in ds and "voltage" in ds and "gtype" in ds.coords:
+        pow_gen = ds["current"] * ds["voltage"]
+        pow_gen = pow_gen.groupby("gtype").sum().sel(gtype=["solar", "wind"])
+
+        df_gen = pow_gen.transpose("time", "gtype").to_pandas()
+        df_gen = df_gen.rename(columns={"solar": "Solar", "wind": "Wind"})
+        dfs.append(df_gen)
+
+    if "DcP" in ds:
+        df_wec = ds["DcP"].to_pandas().to_frame(name="WEC")
+        dfs.append(df_wec)
+
+    if not dfs:
+        return pd.DataFrame(columns=["Solar", "Wind", "WEC"])
+
+    df = pd.concat(dfs, axis=1)
+    df.index = pd.to_datetime(df.index)
+    df.index.name = "time"
+    df = df.sort_index()
+
+    source_order = ["Solar", "Wind", "WEC"]
+    existing_sources = [col for col in source_order if col in df.columns]
+
+    return df[existing_sources].dropna(how="all")
+
+
+def make_monthly_power_statistics(ds):
+    """
+    Interactive 2D plot of monthly power-system statistics.
+
+    Shows all three power sources:
+        Solar, Wind, WEC
+
+    For each source and deployment month:
+        - Median line with q1-q3 error bars
+        - Mean line as dashed trace
+    """
+    df = _power_sources_dataframe(ds)
+
+    if df.empty:
+        fig = go.Figure()
+        fig.update_layout(
+            title="Monthly Power System Statistics",
+            template="simple_white",
+            annotations=[
+                dict(
+                    text="No power-system data available.",
+                    x=0.5,
+                    y=0.5,
+                    xref="paper",
+                    yref="paper",
+                    showarrow=False,
+                )
+            ],
+        )
+        return fig
+
+    deployment_start = df.index.min()
+
+    long_df = (
+        df.reset_index()
+        .melt(
+            id_vars="time",
+            var_name="Source",
+            value_name="Power",
+        )
+        .dropna(subset=["Power"])
+    )
+
+    # Calendar-month index relative to the deployment start.
+    long_df["Deployment month"] = (
+        (long_df["time"].dt.year - deployment_start.year) * 12
+        + (long_df["time"].dt.month - deployment_start.month)
+        + 1
+    )
+    
+    min_days_per_month = 15
+
+    summary = (
+        long_df.groupby(["Source", "Deployment month"])
+        .agg(
+            mean=("Power", "mean"),
+            median=("Power", "median"),
+            q1=("Power", lambda x: x.quantile(0.25)),
+            q3=("Power", lambda x: x.quantile(0.75)),
+            count=("Power", "count"),
+            days_with_data=("time", lambda x: x.dt.normalize().nunique()),
+        )
+        .reset_index()
+    )
+
+    # Keep only source/month combinations with enough valid data days.
+    summary = summary[summary["days_with_data"] >= min_days_per_month].copy()
+    valid_month_keys = summary[["Source", "Deployment month"]].drop_duplicates()
+
+    plotted_long_df = long_df.merge(
+        valid_month_keys,
+        on=["Source", "Deployment month"],
+        how="inner",
+    )
+
+    overall_stats = (
+        plotted_long_df.groupby("Source")["Power"]
+        .agg(overall_mean="mean", overall_median="median")
+        .to_dict("index")
+    )
+    x_offsets = {
+        "Solar": -0.05,
+        "Wind": 0.0,
+        "WEC": 0.05,
+    }
+    source_order = ["Solar", "Wind", "WEC"]
+
+    colors_by_source = {
+        "Solar": px.colors.qualitative.Set1[0],
+        "Wind": px.colors.qualitative.Set1[1],
+        "WEC": px.colors.qualitative.Set1[2],
+    }
+
+    fig = go.Figure()
+
+    for source in source_order:
+        sdf = summary[summary["Source"] == source].sort_values("Deployment month")
+
+        if sdf.empty:
+            continue
+
+        color = colors_by_source.get(source, None)
+        source_overall_mean = overall_stats[source]["overall_mean"]
+        source_overall_median = overall_stats[source]["overall_median"]
+        x_month = sdf["Deployment month"].to_numpy(dtype=float)
+        x_plot = x_month + x_offsets.get(source, 0.0)
+        month_labels = [
+            (deployment_start + pd.DateOffset(months=int(month) - 1)).strftime("%b %Y")
+            for month in sdf["Deployment month"]
+        ]
+
+        customdata = np.column_stack(
+            [
+                month_labels,
+                sdf["q1"].to_numpy(dtype=float),
+                sdf["q3"].to_numpy(dtype=float),
+                sdf["mean"].to_numpy(dtype=float),
+                sdf["median"].to_numpy(dtype=float),
+                sdf["count"].to_numpy(dtype=int),
+                sdf["days_with_data"].to_numpy(dtype=int),
+            ]
+        )
+
+        # Median line with q1-q3 error bars.
+        fig.add_trace(
+            go.Scatter(
+                x=x_plot,
+                y=sdf["median"],
+                mode="lines+markers",
+                name=f"{source} median",     
+                legendgroup=source,
+                line=dict(color=color, width=2),
+                marker=dict(size=8),
+                error_y=dict(
+                    type="data",
+                    symmetric=False,
+                    array=(sdf["q3"] - sdf["median"]).clip(lower=0),
+                    arrayminus=(sdf["median"] - sdf["q1"]).clip(lower=0),
+                    thickness=1.5,
+                    width=5,
+                    color=color,
+                ),
+                customdata=customdata,
+                hovertemplate=(
+                    "<b>%{fullData.legendgroup}</b><br>"
+                    "Median: %{customdata[4]:.1f} W<br>"
+                    "Mean: %{customdata[3]:.1f} W<br>"
+                    "Q1: %{customdata[1]:.1f} W<br>"
+                    "Q3: %{customdata[2]:.1f} W<br>"
+                    "Hourly samples: %{customdata[5]}<br>"
+                    "Valid days: %{customdata[6]}<br>"
+                    "<extra></extra>"
+                ),
+            )
+        )
+        # Mean line. Keep visible, but skip hover to avoid duplicate hover text.
+        fig.add_trace(
+            go.Scatter(
+                x=x_plot,
+                y=sdf["mean"],
+                mode="lines+markers",
+                name=f"{source} mean",
+                legendgroup=source,
+                line=dict(color=color, width=2, dash="dash"),
+                marker=dict(size=7, symbol="diamond"),
+                hoverinfo="skip",
+                showlegend=True,
+            )
+        )
+
+
+    tick_months = sorted(summary["Deployment month"].unique())
+    tick_text = [
+        f"{month}<br>{(deployment_start + pd.DateOffset(months=int(month) - 1)).strftime('%b %Y')}"
+        for month in tick_months
+    ]
+
+    fig.update_layout(
+        title="Monthly Power System Statistics",
+        xaxis_title="Deployment month",
+        yaxis_title="Avg. hourly power [W]",
+        template="simple_white",
+        # hovermode="x unified",
+        hovermode = 'closest',
+        legend_title_text="Power source / statistic",
+    )
+
+    fig.update_xaxes(
+        tickmode="array",
+        tickvals=tick_months,
+        ticktext=tick_text,
+    )
+
+    fig.update_yaxes(rangemode="tozero")
+
+    return fig
+
+
 
 def generate_jekyll_includes(ds, ds_pwrsys):
     """
@@ -1506,6 +1742,8 @@ def generate_jekyll_includes(ds, ds_pwrsys):
         'gain_scatter': {'title': 'Damping Gain Analysis', 'description': 'Power output vs. control system damping gain', 'icon': '🎛️'},
         'generators_box': {'title': 'Power Systems Box Plot', 'description': 'Distribution comparison of solar, wind, and WEC power', 'icon': '🔋'},
         'generators_table': {'title': 'Power Systems Statistics', 'description': 'Statistical summary table for all power sources', 'icon': '📋'},
+        'monthly_power_statistics': {'title': 'Monthly Power System Statistics', 'description': 'Monthly mean and median hourly power with q1-q3 ranges for solar, wind, and WEC', 'icon': '📈'
+        },
     }
     
     plots_html = '<ul class="plot-list">\n'
@@ -1712,6 +1950,9 @@ def generate_plots() -> None:
 
     fig13 = make_power_vs_wave_slope(ds)
     fig13.write_html("output/power_vs_wave_slope.html")
+
+    fig14 = make_monthly_power_statistics(ds)
+    fig14.write_html("output/monthly_power_statistics.html")
 
     logger.info("Plot generation complete")
 
