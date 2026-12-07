@@ -1301,14 +1301,12 @@ def make_calendar(ds):
 
     return fig
 
-
 def make_table(ds):
-    pow = ds["current"] * ds["voltage"]
-    pow = pow.groupby("gtype").sum().sel(gtype=["solar", "wind"])
-    tmp1 = ds["DcP"].expand_dims(dim={"gtype": ["WEC"]})
-    pow.name = "Power"
-    pow = xr.concat([pow, tmp1], dim="gtype")
-    pow.attrs = {"units": "W", "long_name": "Power"}
+    pow = _power_sources_dataarray(ds)
+
+    if pow is None:
+        return go.Figure()
+
     df = pow.dropna(dim="time").to_pandas()
 
     def cv(x):
@@ -1319,16 +1317,6 @@ def make_table(ds):
             return x.quantile(n)
 
         def get_ordinal_suffix(n):
-            """
-            Appends the correct English ordinal suffix to a number.
-
-            Examples:
-            1 -> 1st
-            2 -> 2nd
-            3 -> 3rd
-            11 -> 11th
-            21 -> 21st
-            """
             if 11 <= (n % 100) <= 13:
                 suffix = "th"
             elif n % 10 == 1:
@@ -1375,21 +1363,19 @@ def make_table(ds):
             ),
         ]
     )
+
     return fig
 
-
 def make_generators_box(ds):
-    pow = ds["current"] * ds["voltage"]
-    pow = pow.groupby("gtype").sum().sel(gtype=["solar", "wind"])
-    tmp1 = ds["DcP"].expand_dims(dim={"gtype": ["WEC"]})
-    pow.name = "Power"
-    pow = xr.concat([pow, tmp1], dim="gtype")
-    pow.attrs = {"units": "W", "long_name": "Power"}
+    pow = _power_sources_dataarray(ds)
+
+    if pow is None:
+        return go.Figure()
+
     df = pow.dropna(dim="time").to_pandas()
 
     fig = px.box(
         df,
-        #  log_y=True,
         labels={"value": "Avg. hourly power [W]", "gtype": "Type"},
         points="all",
         notched=False,
@@ -1402,63 +1388,73 @@ def make_generators_box(ds):
     fig.update_layout(
         template="simple_white",
     )
-    # fig.update_yaxes(range=[0, np.infty])
+
     fig.update_xaxes(ticktext=["Solar", "Wind", "WEC"])
 
     return fig
 
-def _power_sources_dataframe(ds) -> pd.DataFrame:
+def _power_sources_dataarray(ds):
     """
-    Return hourly power for the three power sources as a DataFrame.
+    Return hourly power for available power sources as an xarray DataArray.
 
-    Columns:
-        Solar, Wind, WEC
+    Output dimensions:
+        time, gtype
 
-    Assumes ds has already been resampled to hourly averages by
-    resample_and_combine().
+    gtype values:
+        solar, wind, WEC
+
+    This keeps the power-source calculation consistent across:
+        - make_table()
+        - make_generators_box()
+        - make_monthly_power_statistics()
     """
-    dfs = []
+    power_arrays = []
 
     if "current" in ds and "voltage" in ds and "gtype" in ds.coords:
-        pow_gen = ds["current"] * ds["voltage"]
-        pow_gen = pow_gen.groupby("gtype").sum().sel(gtype=["solar", "wind"])
+        gen_power = ds["current"] * ds["voltage"]
+        gen_power = gen_power.groupby("gtype").sum()
 
-        df_gen = pow_gen.transpose("time", "gtype").to_pandas()
-        df_gen = df_gen.rename(columns={"solar": "Solar", "wind": "Wind"})
-        dfs.append(df_gen)
+        available_gtypes = set(str(g) for g in gen_power["gtype"].values)
+        selected_gtypes = [
+            gtype for gtype in ["solar", "wind"]
+            if gtype in available_gtypes
+        ]
+
+        if selected_gtypes:
+            power_arrays.append(gen_power.sel(gtype=selected_gtypes))
 
     if "DcP" in ds:
-        df_wec = ds["DcP"].to_pandas().to_frame(name="WEC")
-        dfs.append(df_wec)
+        wec_power = ds["DcP"].expand_dims(dim={"gtype": ["WEC"]})
+        power_arrays.append(wec_power)
 
-    if not dfs:
-        return pd.DataFrame(columns=["Solar", "Wind", "WEC"])
+    if not power_arrays:
+        return None
 
-    df = pd.concat(dfs, axis=1)
-    df.index = pd.to_datetime(df.index)
-    df.index.name = "time"
-    df = df.sort_index()
+    power = xr.concat(power_arrays, dim="gtype")
+    power.name = "Power"
+    power.attrs = {
+        "units": "W",
+        "long_name": "Power",
+    }
 
-    source_order = ["Solar", "Wind", "WEC"]
-    existing_sources = [col for col in source_order if col in df.columns]
+    # Keep a consistent source order when all sources are present.
+    source_order = ["solar", "wind", "WEC"]
+    available_sources = [s for s in source_order if s in power["gtype"].values]
+    power = power.sel(gtype=available_sources)
 
-    return df[existing_sources].dropna(how="all")
-
+    return power
 
 def make_monthly_power_statistics(ds):
     """
     Interactive 2D plot of monthly power-system statistics.
 
-    Shows all three power sources:
-        Solar, Wind, WEC
-
-    For each source and deployment month:
-        - Median line with q1-q3 error bars
-        - Mean line as dashed trace
+    Shows solar, wind, and WEC monthly hourly-power statistics:
+        - median line with q1-q3 error bars
+        - mean line as dashed trace
     """
-    df = _power_sources_dataframe(ds)
+    pow = _power_sources_dataarray(ds)
 
-    if df.empty:
+    if pow is None:
         fig = go.Figure()
         fig.update_layout(
             title="Monthly Power System Statistics",
@@ -1476,25 +1472,28 @@ def make_monthly_power_statistics(ds):
         )
         return fig
 
-    deployment_start = df.index.min()
+    deployment_start = pd.to_datetime(pow["time"].values[0])
 
     long_df = (
-        df.reset_index()
-        .melt(
-            id_vars="time",
-            var_name="Source",
-            value_name="Power",
-        )
+        pow.to_dataframe()
+        .reset_index()
         .dropna(subset=["Power"])
     )
 
-    # Calendar-month index relative to the deployment start.
+    source_labels = {
+        "solar": "Solar",
+        "wind": "Wind",
+        "WEC": "WEC",
+    }
+
+    long_df["Source"] = long_df["gtype"].map(source_labels)
+
     long_df["Deployment month"] = (
         (long_df["time"].dt.year - deployment_start.year) * 12
         + (long_df["time"].dt.month - deployment_start.month)
         + 1
     )
-    
+
     min_days_per_month = 15
 
     summary = (
@@ -1510,8 +1509,26 @@ def make_monthly_power_statistics(ds):
         .reset_index()
     )
 
-    # Keep only source/month combinations with enough valid data days.
     summary = summary[summary["days_with_data"] >= min_days_per_month].copy()
+
+    if summary.empty:
+        fig = go.Figure()
+        fig.update_layout(
+            title="Monthly Power System Statistics",
+            template="simple_white",
+            annotations=[
+                dict(
+                    text=f"No source/month combinations have at least {min_days_per_month} days of valid data.",
+                    x=0.5,
+                    y=0.5,
+                    xref="paper",
+                    yref="paper",
+                    showarrow=False,
+                )
+            ],
+        )
+        return fig
+
     valid_month_keys = summary[["Source", "Deployment month"]].drop_duplicates()
 
     plotted_long_df = long_df.merge(
@@ -1525,11 +1542,13 @@ def make_monthly_power_statistics(ds):
         .agg(overall_mean="mean", overall_median="median")
         .to_dict("index")
     )
+
     x_offsets = {
         "Solar": -0.05,
         "Wind": 0.0,
         "WEC": 0.05,
     }
+
     source_order = ["Solar", "Wind", "WEC"]
 
     colors_by_source = {
@@ -1546,11 +1565,13 @@ def make_monthly_power_statistics(ds):
         if sdf.empty:
             continue
 
-        color = colors_by_source.get(source, None)
-        source_overall_mean = overall_stats[source]["overall_mean"]
-        source_overall_median = overall_stats[source]["overall_median"]
+        color = colors_by_source[source]
         x_month = sdf["Deployment month"].to_numpy(dtype=float)
         x_plot = x_month + x_offsets.get(source, 0.0)
+
+        source_overall_mean = overall_stats[source]["overall_mean"]
+        source_overall_median = overall_stats[source]["overall_median"]
+
         month_labels = [
             (deployment_start + pd.DateOffset(months=int(month) - 1)).strftime("%b %Y")
             for month in sdf["Deployment month"]
@@ -1558,6 +1579,7 @@ def make_monthly_power_statistics(ds):
 
         customdata = np.column_stack(
             [
+                x_month,
                 month_labels,
                 sdf["q1"].to_numpy(dtype=float),
                 sdf["q3"].to_numpy(dtype=float),
@@ -1568,13 +1590,12 @@ def make_monthly_power_statistics(ds):
             ]
         )
 
-        # Median line with q1-q3 error bars.
         fig.add_trace(
             go.Scatter(
                 x=x_plot,
                 y=sdf["median"],
                 mode="lines+markers",
-                name=f"{source} median",     
+                name=f"{source} median",
                 legendgroup=source,
                 line=dict(color=color, width=2),
                 marker=dict(size=8),
@@ -1589,18 +1610,21 @@ def make_monthly_power_statistics(ds):
                 ),
                 customdata=customdata,
                 hovertemplate=(
-                    "<b>%{fullData.legendgroup}</b><br>"
-                    "Median: %{customdata[4]:.1f} W<br>"
-                    "Mean: %{customdata[3]:.1f} W<br>"
-                    "Q1: %{customdata[1]:.1f} W<br>"
-                    "Q3: %{customdata[2]:.1f} W<br>"
-                    "Hourly samples: %{customdata[5]}<br>"
-                    "Valid days: %{customdata[6]}<br>"
+                    "<b>%{fullData.legendgroup} median</b><br>"
+                    "Deployment month: %{customdata[0]:.0f}<br>"
+                    "Calendar month: %{customdata[1]}<br>"
+                    "Median: %{customdata[5]:.1f} W<br>"
+                    "Mean: %{customdata[4]:.1f} W<br>"
+                    "Q1: %{customdata[2]:.1f} W<br>"
+                    "Q3: %{customdata[3]:.1f} W<br>"
+                    "Hourly samples: %{customdata[6]}<br>"
+                    "Valid days: %{customdata[7]}<br>"
                     "<extra></extra>"
                 ),
             )
         )
-        # Mean line. Keep visible, but skip hover to avoid duplicate hover text.
+
+        # Mean line.
         fig.add_trace(
             go.Scatter(
                 x=x_plot,
@@ -1610,13 +1634,25 @@ def make_monthly_power_statistics(ds):
                 legendgroup=source,
                 line=dict(color=color, width=2, dash="dash"),
                 marker=dict(size=7, symbol="diamond"),
-                hoverinfo="skip",
+                customdata=customdata,
+                hovertemplate=(
+                    "<b>%{fullData.legendgroup} mean</b><br>"
+                    "Deployment month: %{customdata[0]:.0f}<br>"
+                    "Calendar month: %{customdata[1]}<br>"
+                    "Mean: %{customdata[4]:.1f} W<br>"
+                    "Median: %{customdata[5]:.1f} W<br>"
+                    "Q1: %{customdata[2]:.1f} W<br>"
+                    "Q3: %{customdata[3]:.1f} W<br>"
+                    "Hourly samples: %{customdata[6]}<br>"
+                    "Valid days: %{customdata[7]}<br>"
+                    "<extra></extra>"
+                ),
                 showlegend=True,
             )
         )
 
-
     tick_months = sorted(summary["Deployment month"].unique())
+
     tick_text = [
         f"{month}<br>{(deployment_start + pd.DateOffset(months=int(month) - 1)).strftime('%b %Y')}"
         for month in tick_months
@@ -1627,8 +1663,7 @@ def make_monthly_power_statistics(ds):
         xaxis_title="Deployment month",
         yaxis_title="Avg. hourly power [W]",
         template="simple_white",
-        # hovermode="x unified",
-        hovermode = 'closest',
+        hovermode="closest",
         legend_title_text="Power source / statistic",
     )
 
@@ -1636,13 +1671,12 @@ def make_monthly_power_statistics(ds):
         tickmode="array",
         tickvals=tick_months,
         ticktext=tick_text,
+        range=[min(tick_months) - 0.5, max(tick_months) + 0.5],
     )
 
     fig.update_yaxes(rangemode="tozero")
 
     return fig
-
-
 
 def generate_jekyll_includes(ds, ds_pwrsys):
     """
